@@ -287,6 +287,209 @@ def show_category_image(name: str):
     )
 
 
+
+# =========================================================
+# ACCOUNT LOGIN AND MONGODB PATIENT HISTORY
+# =========================================================
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timezone
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+
+def hash_password(password: str, salt: str | None = None):
+    """Create a salted PBKDF2 password hash; never store plain-text passwords."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt), 310_000
+    ).hex()
+    return salt, digest
+
+
+def verify_password(password: str, salt: str, stored_hash: str) -> bool:
+    _, candidate = hash_password(password, salt)
+    return hmac.compare_digest(candidate, stored_hash)
+
+
+@st.cache_resource(show_spinner=False)
+def get_database(mongodb_uri: str):
+    client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=7000)
+    client.admin.command("ping")
+    database = client["skinsense_ai"]
+    database["users"].create_index("email", unique=True)
+    database["reports"].create_index([("user_email", 1), ("created_at", -1)])
+    return database
+
+
+def show_account_page(database):
+    st.markdown(
+        """
+        <section class="hero">
+            <div class="eyebrow">Your private workspace</div>
+            <div class="hero-title">Welcome to SkinSense AI</div>
+            <div class="hero-copy">
+                Sign in to use the skin assessment tool and keep a private
+                record of your previous assessment results.
+            </div>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    login_tab, signup_tab = st.tabs(["Login", "Create account"])
+
+    with login_tab:
+        with st.form("login_form"):
+            email = st.text_input("Email address", key="login_email").strip().lower()
+            password = st.text_input("Password", type="password", key="login_password")
+            login_clicked = st.form_submit_button("Login", use_container_width=True)
+
+        if login_clicked:
+            if not email or not password:
+                st.warning("Please enter your email address and password.")
+            else:
+                user = database["users"].find_one({"email": email})
+                if user and verify_password(
+                    password, user["password_salt"], user["password_hash"]
+                ):
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_email"] = email
+                    st.success("Login successful.")
+                    st.rerun()
+                else:
+                    st.error("Email address or password is incorrect.")
+
+    with signup_tab:
+        with st.form("signup_form"):
+            new_email = st.text_input("Email address", key="signup_email").strip().lower()
+            new_password = st.text_input(
+                "Create password (at least 8 characters)",
+                type="password",
+                key="signup_password",
+            )
+            confirm_password = st.text_input(
+                "Confirm password", type="password", key="signup_confirm"
+            )
+            signup_clicked = st.form_submit_button(
+                "Create account", use_container_width=True
+            )
+
+        if signup_clicked:
+            if not new_email or "@" not in new_email or "." not in new_email.split("@")[-1]:
+                st.warning("Please enter a valid email address.")
+            elif len(new_password) < 8:
+                st.warning("Password must contain at least 8 characters.")
+            elif new_password != confirm_password:
+                st.warning("The passwords do not match.")
+            else:
+                salt, password_hash = hash_password(new_password)
+                try:
+                    database["users"].insert_one(
+                        {
+                            "email": new_email,
+                            "password_salt": salt,
+                            "password_hash": password_hash,
+                            "created_at": datetime.now(timezone.utc),
+                        }
+                    )
+                    st.success("Account created. Please open the Login tab to sign in.")
+                except DuplicateKeyError:
+                    st.error("An account with this email address already exists.")
+                except PyMongoError:
+                    st.error("Account could not be created. Please try again later.")
+
+    st.caption(
+        "Privacy note: assessment history stores the result, selected symptoms, "
+        "duration and date. Uploaded skin images are not saved."
+    )
+
+
+def save_assessment(database, user_email, disease, confidence, symptoms, duration):
+    database["reports"].insert_one(
+        {
+            "user_email": user_email,
+            "condition": str(disease),
+            "confidence": float(confidence),
+            "symptoms": list(symptoms),
+            "duration": str(duration),
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+
+
+def show_patient_history(database, user_email):
+    st.markdown("## Patient History")
+    st.write("Your previous assessment reports are shown here.")
+
+    reports = list(
+        database["reports"]
+        .find({"user_email": user_email})
+        .sort("created_at", -1)
+        .limit(100)
+    )
+
+    if not reports:
+        st.info("No saved assessment reports yet. Complete an assessment to see it here.")
+        return
+
+    st.caption(f"Showing {len(reports)} recent report(s).")
+    for report in reports:
+        report_id = str(report["_id"])
+        created = report.get("created_at")
+        if created:
+            date_text = created.strftime("%d %b %Y, %I:%M %p UTC")
+        else:
+            date_text = "Date unavailable"
+
+        with st.container(border=True):
+            st.markdown(f"### {report.get('condition', 'Assessment')}")
+            st.caption(date_text)
+            st.write(f"**Model confidence score:** {report.get('confidence', 0):.1f}%")
+            st.write(f"**Symptoms:** {', '.join(report.get('symptoms', [])) or 'Not recorded'}")
+            st.write(f"**Duration:** {report.get('duration', 'Not recorded')}")
+            if st.button("Delete this report", key=f"delete_report_{report_id}"):
+                database["reports"].delete_one(
+                    {"_id": report["_id"], "user_email": user_email}
+                )
+                st.success("Report deleted.")
+                st.rerun()
+
+    st.caption(
+        "These are experimental model outputs for awareness only, not medical diagnoses."
+    )
+
+
+# Connect to MongoDB Atlas using Streamlit secrets.
+try:
+    MONGODB_URI = st.secrets["MONGODB_URI"]
+except Exception:
+    st.error("MongoDB connection is not configured yet.")
+    st.info(
+        "Before using Login/Signup, add MONGODB_URI in Streamlit Cloud → "
+        "App settings → Secrets. Do not put your database password in this code "
+        "or share it in chat."
+    )
+    st.stop()
+
+try:
+    db = get_database(MONGODB_URI)
+except Exception:
+    st.error("Could not connect to the SkinSense AI database.")
+    st.info(
+        "Check the MongoDB Atlas connection string and Network Access settings, "
+        "then restart the Streamlit app."
+    )
+    st.stop()
+
+if not st.session_state.get("authenticated"):
+    show_account_page(db)
+    st.stop()
+
+CURRENT_USER_EMAIL = st.session_state["user_email"]
+
+
 # =========================================================
 # MODEL AND CLASS LABELS
 # =========================================================
@@ -434,10 +637,17 @@ with st.sidebar:
     st.markdown("---")
     page = st.radio(
         "NAVIGATION",
-        ["Home", "Skin Assessment", "About Project"],
+        ["Home", "Skin Assessment", "Patient History", "About Project"],
         key="page_nav",
         label_visibility="visible",
     )
+    st.markdown("---")
+    st.caption(f"Signed in as: {CURRENT_USER_EMAIL}")
+    if st.button("Logout", use_container_width=True):
+        st.session_state.pop("authenticated", None)
+        st.session_state.pop("user_email", None)
+        st.session_state["page_nav"] = "Home"
+        st.rerun()
     st.markdown("---")
     st.markdown("**A thoughtful first step towards skin awareness.**")
     st.caption("Educational project • Not a medical diagnosis")
@@ -530,11 +740,9 @@ if page == "Home":
             "Upload a clear skin image, select any symptoms you are experiencing, "
             "and review the model's experimental output."
         )
-        st.button(
-            "Go to Skin Assessment",
-            use_container_width=False,
-            on_click=lambda: st.session_state.update({"page_nav": "Skin Assessment"}),
-        )
+        if st.button("Go to Skin Assessment", use_container_width=False):
+            st.session_state["page_nav"] = "Skin Assessment"
+            st.rerun()
 
         st.markdown(
             '<div class="note">SkinSense AI is an educational prototype. '
@@ -618,7 +826,16 @@ elif page == "Skin Assessment":
             try:
                 with st.spinner("Reviewing the image with the experimental model..."):
                     disease, confidence = predict_image(preview_image)
+                    save_assessment(
+                        db,
+                        CURRENT_USER_EMAIL,
+                        disease,
+                        confidence,
+                        symptoms,
+                        duration,
+                    )
 
+                st.success("This assessment has been saved in your Patient History.")
                 info = CARE_INFO.get(
                     disease,
                     {
@@ -685,6 +902,13 @@ elif page == "Skin Assessment":
             except Exception as exc:
                 st.error("The assessment could not be completed.")
                 st.code(str(exc))
+
+
+# =========================================================
+# PATIENT HISTORY
+# =========================================================
+elif page == "Patient History":
+    show_patient_history(db, CURRENT_USER_EMAIL)
 
 
 # =========================================================
